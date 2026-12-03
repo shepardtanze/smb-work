@@ -1,0 +1,168 @@
+From 39b3be9cea111f03a84bfb43441329af0c448123 Mon Sep 17 00:00:00 2001
+Message-ID: <39b3be9cea111f03a84bfb43441329af0c448123.1796304945.git.tanze@kylinos.cn>
+In-Reply-To: <cover.1796304945.git.tanze@kylinos.cn>
+References: <cover.1796304945.git.tanze@kylinos.cn>
+From: Ze Tan <tanze@kylinos.cn>
+Date: Thu, 10 Sep 2026 11:39:33 +0800
+Subject: [RFC PATCH v2 15/20] smb: client: negotiate POSIX extension versions
+
+Offer the POSIX v1 and v2 tags and record the server's choice.
+Reject responses that do not contain exactly one known tag.
+
+Signed-off-by: Ze Tan <tanze@kylinos.cn>
+---
+ fs/smb/client/cifs_debug.c |  4 +--
+ fs/smb/client/cifsglob.h   |  2 +-
+ fs/smb/client/connect.c    |  2 +-
+ fs/smb/client/smb2pdu.c    | 63 +++++++++++++++++++++++++-------------
+ 4 files changed, 45 insertions(+), 26 deletions(-)
+
+diff --git a/fs/smb/client/cifs_debug.c b/fs/smb/client/cifs_debug.c
+index 577f0ddede90..36e53c773eef 100644
+--- a/fs/smb/client/cifs_debug.c
++++ b/fs/smb/client/cifs_debug.c
+@@ -521,8 +521,8 @@ static int cifs_debug_data_proc_show(struct seq_file *m, void *v)
+ 			server->dialect);
+ 		if (server->sign)
+ 			seq_printf(m, " signed");
+-		if (server->posix_ext_supported)
+-			seq_printf(m, " posix");
++		if (server->posix_ext_version)
++			seq_printf(m, " posix=%u", server->posix_ext_version);
+ 		if (server->nosharesock)
+ 			seq_printf(m, " nosharesock");
+ 
+diff --git a/fs/smb/client/cifsglob.h b/fs/smb/client/cifsglob.h
+index b537f8454c4e..d9d6f4ba61d0 100644
+--- a/fs/smb/client/cifsglob.h
++++ b/fs/smb/client/cifsglob.h
+@@ -798,7 +798,7 @@ struct TCP_Server_Info {
+ 	__le16	cipher_type;
+ 	 /* save initial negprot hash */
+ 	__u8	preauth_sha_hash[SMB2_PREAUTH_HASH_SIZE];
+-	bool	posix_ext_supported;
++	u8	posix_ext_version;
+ 	struct delayed_work reconnect; /* reconnect workqueue job */
+ 	struct mutex reconnect_mutex; /* prevent simultaneous reconnects */
+ 	bool need_sock_shutdown; /* shutdown socket when need to reconnect */
+diff --git a/fs/smb/client/connect.c b/fs/smb/client/connect.c
+index 064b70bf1fdf..52f087917b65 100644
+--- a/fs/smb/client/connect.c
++++ b/fs/smb/client/connect.c
+@@ -2850,7 +2850,7 @@ cifs_get_tcon(struct cifs_ses *ses, struct smb3_fs_context *ctx, bool unlinked)
+ 	}
+ 
+ 	if (ctx->linux_ext) {
+-		if (ses->server->posix_ext_supported) {
++		if (ses->server->posix_ext_version) {
+ 			tcon->posix_extensions = true;
+ 			pr_warn_once("SMB3.11 POSIX Extensions are experimental\n");
+ 		} else if ((ses->server->vals->protocol_id == SMB311_PROT_ID) ||
+diff --git a/fs/smb/client/smb2pdu.c b/fs/smb/client/smb2pdu.c
+index 8d6c11099f6a..7760c134437a 100644
+--- a/fs/smb/client/smb2pdu.c
++++ b/fs/smb/client/smb2pdu.c
+@@ -753,25 +753,14 @@ build_netname_ctxt(struct smb2_netname_neg_context *pneg_ctxt, char *hostname)
+ static void
+ build_posix_ctxt(struct smb2_posix_neg_context *pneg_ctxt)
+ {
++	u8 *tags = (u8 *)pneg_ctxt + sizeof(struct smb2_neg_context);
++
+ 	pneg_ctxt->ContextType = SMB2_POSIX_EXTENSIONS_AVAILABLE;
+-	pneg_ctxt->DataLength = cpu_to_le16(POSIX_CTXT_DATA_LEN);
+-	/* SMB2_CREATE_TAG_POSIX is "0x93AD25509CB411E7B42383DE968BCD7C" */
+-	pneg_ctxt->Name[0] = 0x93;
+-	pneg_ctxt->Name[1] = 0xAD;
+-	pneg_ctxt->Name[2] = 0x25;
+-	pneg_ctxt->Name[3] = 0x50;
+-	pneg_ctxt->Name[4] = 0x9C;
+-	pneg_ctxt->Name[5] = 0xB4;
+-	pneg_ctxt->Name[6] = 0x11;
+-	pneg_ctxt->Name[7] = 0xE7;
+-	pneg_ctxt->Name[8] = 0xB4;
+-	pneg_ctxt->Name[9] = 0x23;
+-	pneg_ctxt->Name[10] = 0x83;
+-	pneg_ctxt->Name[11] = 0xDE;
+-	pneg_ctxt->Name[12] = 0x96;
+-	pneg_ctxt->Name[13] = 0x8B;
+-	pneg_ctxt->Name[14] = 0xCD;
+-	pneg_ctxt->Name[15] = 0x7C;
++	pneg_ctxt->DataLength = cpu_to_le16(2 * SMB2_POSIX_TAG_LEN);
++	pneg_ctxt->Reserved = 0;
++	memcpy(tags, SMB2_POSIX_TAG_V1, SMB2_POSIX_TAG_LEN);
++	memcpy(tags + SMB2_POSIX_TAG_LEN, SMB2_POSIX_TAG_V2,
++	       SMB2_POSIX_TAG_LEN);
+ }
+ 
+ static void
+@@ -826,8 +815,9 @@ assemble_neg_contexts(struct smb2_negotiate_req *req,
+ 	cifs_server_unlock(pserver);
+ 
+ 	build_posix_ctxt((struct smb2_posix_neg_context *)pneg_ctxt);
+-	*total_len += sizeof(struct smb2_posix_neg_context);
+-	pneg_ctxt += sizeof(struct smb2_posix_neg_context);
++	ctxt_len = sizeof(struct smb2_neg_context) + 2 * SMB2_POSIX_TAG_LEN;
++	*total_len += ctxt_len;
++	pneg_ctxt += ctxt_len;
+ 	neg_context_count++;
+ 
+ 	if (server->compression.requested) {
+@@ -1009,6 +999,28 @@ static void decode_signing_ctx(struct TCP_Server_Info *server,
+ 		     server->signing_algorithm);
+ }
+ 
++static int decode_posix_ctx(struct TCP_Server_Info *server,
++			    struct smb2_posix_neg_context *pctxt)
++{
++	const u8 *tag = (u8 *)pctxt + sizeof(struct smb2_neg_context);
++
++	if (le16_to_cpu(pctxt->DataLength) != SMB2_POSIX_TAG_LEN) {
++		cifs_server_dbg(VFS, "Invalid POSIX negotiate context length\n");
++		return -EINVAL;
++	}
++
++	if (!memcmp(tag, SMB2_POSIX_TAG_V2, SMB2_POSIX_TAG_LEN))
++		server->posix_ext_version = SMB2_POSIX_VERSION_2;
++	else if (!memcmp(tag, SMB2_POSIX_TAG_V1, SMB2_POSIX_TAG_LEN))
++		server->posix_ext_version = SMB2_POSIX_VERSION_1;
++	else {
++		cifs_server_dbg(VFS, "Unknown POSIX negotiate context tag\n");
++		return -EINVAL;
++	}
++
++	return 0;
++}
++
+ 
+ static int smb311_decode_neg_context(struct smb2_negotiate_rsp *rsp,
+ 				     struct TCP_Server_Info *server,
+@@ -1018,8 +1030,10 @@ static int smb311_decode_neg_context(struct smb2_negotiate_rsp *rsp,
+ 	unsigned int offset = le32_to_cpu(rsp->NegotiateContextOffset);
+ 	unsigned int ctxt_cnt = le16_to_cpu(rsp->NegotiateContextCount);
+ 	unsigned int len_of_ctxts, i;
++	int posix_ctxt_cnt = 0;
+ 	int rc = 0;
+ 
++	server->posix_ext_version = 0;
+ 	cifs_dbg(FYI, "decoding %d negotiate contexts\n", ctxt_cnt);
+ 	if (len_of_smb <= offset) {
+ 		cifs_server_dbg(VFS, "Invalid response: negotiate context offset\n");
+@@ -1056,8 +1070,13 @@ static int smb311_decode_neg_context(struct smb2_negotiate_rsp *rsp,
+ 		else if (pctx->ContextType == SMB2_COMPRESSION_CAPABILITIES)
+ 			decode_compress_ctx(server,
+ 				(struct smb2_compression_capabilities_context *)pctx);
+-		else if (pctx->ContextType == SMB2_POSIX_EXTENSIONS_AVAILABLE)
+-			server->posix_ext_supported = true;
++		else if (pctx->ContextType == SMB2_POSIX_EXTENSIONS_AVAILABLE) {
++			if (posix_ctxt_cnt++)
++				rc = -EINVAL;
++			else
++				rc = decode_posix_ctx(server,
++					(struct smb2_posix_neg_context *)pctx);
++		}
+ 		else if (pctx->ContextType == SMB2_SIGNING_CAPABILITIES)
+ 			decode_signing_ctx(server,
+ 				(struct smb2_signing_capabilities *)pctx);
+-- 
+2.43.0
+

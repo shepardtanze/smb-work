@@ -1,0 +1,72 @@
+From e7b6beb7eae1d916e55fefadeef5de3022a7479c Mon Sep 17 00:00:00 2001
+Message-ID: <e7b6beb7eae1d916e55fefadeef5de3022a7479c.1796304945.git.tanze@kylinos.cn>
+In-Reply-To: <cover.1796304945.git.tanze@kylinos.cn>
+References: <cover.1796304945.git.tanze@kylinos.cn>
+From: Ze Tan <tanze@kylinos.cn>
+Date: Wed, 2 Dec 2026 10:10:42 +0800
+Subject: [RFC PATCH v2 20/20] smb: client: query POSIX inode info on open and
+ create
+
+On SMB3.1.1 POSIX mounts, cifs_nt_open() and __cifs_do_create() fall
+through to cifs_get_inode_info() with the non-POSIX SMB2_open()
+response buffer. That populates uid, gid, and mode from mount defaults
+and overwrites the server's real POSIX ownership and permissions on
+the cached inode, causing subsequent local permission checks such as
+fchmod() after chown to fail with -EPERM.
+
+Use smb311_posix_get_inode_info() when tcon->posix_extensions is
+enabled in both paths, matching cifs_lookup() and cifs_reopen_file(),
+and invalidate the cached attribute timestamp before revalidating in
+cifs_nt_open() so size and identity changes are picked up.
+
+Signed-off-by: Ze Tan <tanze@kylinos.cn>
+---
+ fs/smb/client/dir.c  | 7 ++++++-
+ fs/smb/client/file.c | 9 +++++++--
+ 2 files changed, 13 insertions(+), 3 deletions(-)
+
+diff --git a/fs/smb/client/dir.c b/fs/smb/client/dir.c
+index eff4575f2bb3..0abe10299927 100644
+--- a/fs/smb/client/dir.c
++++ b/fs/smb/client/dir.c
+@@ -441,7 +441,12 @@ static int __cifs_do_create(struct inode *dir, struct dentry *direntry,
+ 	{
+ #endif /* CONFIG_CIFS_ALLOW_INSECURE_LEGACY */
+ 		/* TODO: Add support for calling POSIX query info here, but passing in fid */
+-		rc = cifs_get_inode_info(&newinode, full_path, buf, dir->i_sb, xid, fid);
++		if (tcon->posix_extensions)
++			rc = smb311_posix_get_inode_info(&newinode, full_path,
++							 NULL, dir->i_sb, xid);
++		else
++			rc = cifs_get_inode_info(&newinode, full_path, buf,
++						 dir->i_sb, xid, fid);
+ 		if (newinode) {
+ 			if (server->ops->set_lease_key)
+ 				server->ops->set_lease_key(newinode, fid);
+diff --git a/fs/smb/client/file.c b/fs/smb/client/file.c
+index e7ed1ad58f37..c9bd29583ba1 100644
+--- a/fs/smb/client/file.c
++++ b/fs/smb/client/file.c
+@@ -1071,12 +1071,17 @@ static int cifs_nt_open(const char *full_path, struct inode *inode, struct cifs_
+ 		CIFS_I(inode)->lease_granted = true;
+ 
+ 	/* TODO: Add support for calling posix query info but with passing in fid */
+-	if (tcon->unix_ext)
++	if (tcon->posix_extensions) {
++		CIFS_I(inode)->time = 0;
++		rc = smb311_posix_get_inode_info(&inode, full_path, NULL,
++						 inode->i_sb, xid);
++	} else if (tcon->unix_ext) {
+ 		rc = cifs_get_inode_info_unix(&inode, full_path, inode->i_sb,
+ 					      xid);
+-	else
++	} else {
+ 		rc = cifs_get_inode_info(&inode, full_path, buf, inode->i_sb,
+ 					 xid, fid);
++	}
+ 
+ 	if (rc) {
+ 		server->ops->close(xid, tcon, fid);
+-- 
+2.43.0
+

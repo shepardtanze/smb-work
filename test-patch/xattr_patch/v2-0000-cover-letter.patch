@@ -1,0 +1,61 @@
+From e7b6beb7eae1d916e55fefadeef5de3022a7479c Mon Sep 17 00:00:00 2001
+Message-ID: <cover.1796304945.git.tanze@kylinos.cn>
+From: Ze Tan <tanze@kylinos.cn>
+Date: Thu, 3 Dec 2026 21:35:45 +0800
+Subject: [RFC PATCH v2 00/20] *** SUBJECT HERE ***
+
+*** BLURB HERE ***
+
+Ze Tan (20):
+  ksmbd: extract SMB EA backing xattr name mapping
+  ksmbd: extract SMB EA response name handling
+  ksmbd: match SMB2 EA names by exact length
+  ksmbd: handle empty and disappearing EAs
+  ksmbd: bound SMB2 EA name debug output
+  smb: common: define SMB3 POSIX extension version tags
+  ksmbd: prepare POSIX extension version negotiation
+  ksmbd: set namespace-qualified EAs
+  ksmbd: query namespace-qualified EAs
+  ksmbd: exclude ACL xattrs from SMB2 EA queries and sets
+  ksmbd: advertise POSIX extension v2
+  ksmbd: enforce SD permissions before modifying ACLs
+  ksmbd: support Unix well-known SIDs in sid_to_id()
+  smb: client: prepare EA opens for inode lease reuse
+  smb: client: negotiate POSIX extension versions
+  smb: client: avoid batch oplocks for reentrant POSIX EAs
+  smb: client: send namespace-qualified EAs
+  smb: client: parse namespace-qualified EAs
+  smb: client: query named EAs directly
+  smb: client: query POSIX inode info on open and create
+
+ fs/smb/client/cifs_debug.c        |   4 +-
+ fs/smb/client/cifsfs.h            |   1 +
+ fs/smb/client/cifsglob.h          |   6 +-
+ fs/smb/client/cifssmb.c           |   6 +-
+ fs/smb/client/connect.c           |   2 +-
+ fs/smb/client/dir.c               |   7 +-
+ fs/smb/client/file.c              |   9 +-
+ fs/smb/client/inode.c             |   2 +-
+ fs/smb/client/smb1ops.c           |   4 +-
+ fs/smb/client/smb1proto.h         |   5 +-
+ fs/smb/client/smb2file.c          |  20 ++
+ fs/smb/client/smb2ops.c           |  95 +++++--
+ fs/smb/client/smb2pdu.c           |  63 +++--
+ fs/smb/client/smb2pdu.h           |   6 +
+ fs/smb/client/smb2proto.h         |   5 +-
+ fs/smb/client/xattr.c             | 107 +++++++-
+ fs/smb/common/smb2pdu.h           |  13 +-
+ fs/smb/server/connection.c        |   2 +-
+ fs/smb/server/connection.h        |   2 +-
+ fs/smb/server/mgmt/user_session.c |   2 +-
+ fs/smb/server/smb2pdu.c           | 415 ++++++++++++++++++++++++------
+ fs/smb/server/smbacl.c            |  82 ++++--
+ fs/smb/server/smbacl.h            |   3 +-
+ fs/smb/server/xattr.h             |  14 +
+ 24 files changed, 690 insertions(+), 185 deletions(-)
+
+
+base-commit: d0ab69b8547d85d27caa8703ae25bac9cbf9d82a
+-- 
+2.43.0
+

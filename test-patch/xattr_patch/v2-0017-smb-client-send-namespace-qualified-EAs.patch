@@ -1,0 +1,193 @@
+From c69cf34b32ae957981737979a8aba6cbfe267629 Mon Sep 17 00:00:00 2001
+Message-ID: <c69cf34b32ae957981737979a8aba6cbfe267629.1796304945.git.tanze@kylinos.cn>
+In-Reply-To: <cover.1796304945.git.tanze@kylinos.cn>
+References: <cover.1796304945.git.tanze@kylinos.cn>
+From: Ze Tan <tanze@kylinos.cn>
+Date: Thu, 10 Sep 2026 11:43:37 +0800
+Subject: [RFC PATCH v2 17/20] smb: client: send namespace-qualified EAs
+
+Send complete Linux xattr names on POSIX v2 mounts and accept any
+valid namespace. Preserve legacy user namespace encoding otherwise.
+
+Signed-off-by: Ze Tan <tanze@kylinos.cn>
+---
+ fs/smb/client/xattr.c | 105 +++++++++++++++++++++++++++++++++++++++---
+ 1 file changed, 98 insertions(+), 7 deletions(-)
+
+diff --git a/fs/smb/client/xattr.c b/fs/smb/client/xattr.c
+index 48d1b58a50f6..8c4658d06bc5 100644
+--- a/fs/smb/client/xattr.c
++++ b/fs/smb/client/xattr.c
+@@ -36,11 +36,68 @@
+ #define SMB3_XATTR_CIFS_NTSD_FULL "system.smb3_ntsd_full" /* owner/DACL/SACL */
+ #define SMB3_XATTR_ATTRIB "smb3.dosattrib"  /* full name: user.smb3.dosattrib */
+ #define SMB3_XATTR_CREATETIME "smb3.creationtime"  /* user.smb3.creationtime */
+-/* BB need to add server (Samba e.g) support for security and trusted prefix */
+-
+ enum { XATTR_USER, XATTR_CIFS_ACL, XATTR_ACL_ACCESS, XATTR_ACL_DEFAULT,
+ 	XATTR_CIFS_NTSD_SACL, XATTR_CIFS_NTSD_OWNER,
+-	XATTR_CIFS_NTSD, XATTR_CIFS_NTSD_FULL };
++	XATTR_CIFS_NTSD, XATTR_CIFS_NTSD_FULL, XATTR_OS2, XATTR_POSIX };
++
++static bool cifs_valid_posix_ea_name(const char *name, size_t name_len)
++{
++	const char *separator;
++	size_t offset = 0;
++	unicode_t codepoint;
++	int char_len;
++
++	if (!name_len || name_len > XATTR_NAME_MAX ||
++	    memchr(name, '\0', name_len))
++		return false;
++
++	separator = memchr(name, '.', name_len);
++	if (!separator || separator == name || separator == name + name_len - 1)
++		return false;
++
++	while (offset < name_len) {
++		char_len = utf8_to_utf32(name + offset, name_len - offset,
++					 &codepoint);
++		if (char_len < 0)
++			return false;
++		offset += char_len;
++	}
++
++	return true;
++}
++
++static const char *
++cifs_xattr_wire_name(const struct xattr_handler *handler, const char *name,
++		     struct cifs_tcon *tcon, char **allocated_name)
++{
++	const char *wire_name;
++
++	*allocated_name = NULL;
++	if (!tcon->posix_extensions ||
++	    tcon->ses->server->posix_ext_version < SMB2_POSIX_VERSION_2) {
++		if (handler->flags == XATTR_POSIX)
++			return ERR_PTR(-EOPNOTSUPP);
++		return name;
++	}
++
++	if (handler->flags == XATTR_OS2) {
++		*allocated_name = kasprintf(GFP_KERNEL, "%s%s",
++					 XATTR_USER_PREFIX, name);
++		if (!*allocated_name)
++			return ERR_PTR(-ENOMEM);
++		wire_name = *allocated_name;
++	} else {
++		wire_name = xattr_full_name(handler, name);
++	}
++
++	if (!cifs_valid_posix_ea_name(wire_name, strlen(wire_name))) {
++		kfree(*allocated_name);
++		*allocated_name = NULL;
++		return ERR_PTR(-EINVAL);
++	}
++
++	return wire_name;
++}
+ 
+ static int cifs_attrib_set(unsigned int xid, struct cifs_tcon *pTcon,
+ 			   struct inode *inode, const char *full_path,
+@@ -103,6 +160,8 @@ static int cifs_xattr_set(const struct xattr_handler *handler,
+ 	struct tcon_link *tlink;
+ 	struct cifs_tcon *pTcon;
+ 	const char *full_path;
++	const char *ea_name;
++	char *allocated_name;
+ 	void *page;
+ 
+ 	tlink = cifs_sb_tlink(cifs_sb);
+@@ -148,17 +207,28 @@ static int cifs_xattr_set(const struct xattr_handler *handler,
+ 				CIFS_I(inode)->time = 0;
+ 			break;
+ 		}
++		fallthrough;
++	case XATTR_OS2:
++	case XATTR_POSIX:
+ 
+ 		if (cifs_sb_flags(cifs_sb) & CIFS_MOUNT_NO_XATTR)
+ 			goto out;
+ 
++		ea_name = cifs_xattr_wire_name(handler, name, pTcon,
++					       &allocated_name);
++		if (IS_ERR(ea_name)) {
++			rc = PTR_ERR(ea_name);
++			break;
++		}
++
+ 		if (pTcon->ses->server->ops->set_EA) {
+ 			rc = pTcon->ses->server->ops->set_EA(xid, pTcon,
+-				full_path, name, value, (__u16)size,
+-				cifs_sb, NULL);
++				full_path, ea_name, value, (__u16)size,
++				cifs_sb, inode);
+ 			if (rc == 0)
+ 				inode_set_ctime_current(inode);
+ 		}
++		kfree(allocated_name);
+ 		break;
+ 
+ 	case XATTR_CIFS_ACL:
+@@ -279,6 +349,8 @@ static int cifs_xattr_get(const struct xattr_handler *handler,
+ 	struct tcon_link *tlink;
+ 	struct cifs_tcon *pTcon;
+ 	const char *full_path;
++	const char *ea_name;
++	char *allocated_name;
+ 	void *page;
+ 
+ 	tlink = cifs_sb_tlink(cifs_sb);
+@@ -308,13 +380,24 @@ static int cifs_xattr_get(const struct xattr_handler *handler,
+ 			rc = cifs_creation_time_get(dentry, inode, value, size);
+ 			break;
+ 		}
++		fallthrough;
++	case XATTR_OS2:
++	case XATTR_POSIX:
+ 
+ 		if (cifs_sb_flags(cifs_sb) & CIFS_MOUNT_NO_XATTR)
+ 			goto out;
+ 
++		ea_name = cifs_xattr_wire_name(handler, name, pTcon,
++					       &allocated_name);
++		if (IS_ERR(ea_name)) {
++			rc = PTR_ERR(ea_name);
++			break;
++		}
++
+ 		if (pTcon->ses->server->ops->query_all_EAs)
+ 			rc = pTcon->ses->server->ops->query_all_EAs(xid, pTcon,
+-				full_path, name, value, size, cifs_sb, NULL);
++				full_path, ea_name, value, size, cifs_sb, inode);
++		kfree(allocated_name);
+ 		break;
+ 
+ 	case XATTR_CIFS_ACL:
+@@ -441,7 +524,14 @@ static const struct xattr_handler cifs_user_xattr_handler = {
+ /* os2.* attributes are treated like user.* attributes */
+ static const struct xattr_handler cifs_os2_xattr_handler = {
+ 	.prefix = XATTR_OS2_PREFIX,
+-	.flags = XATTR_USER,
++	.flags = XATTR_OS2,
++	.get = cifs_xattr_get,
++	.set = cifs_xattr_set,
++};
++
++static const struct xattr_handler cifs_posix_xattr_handler = {
++	.prefix = "",
++	.flags = XATTR_POSIX,
+ 	.get = cifs_xattr_get,
+ 	.set = cifs_xattr_set,
+ };
+@@ -531,5 +621,6 @@ const struct xattr_handler * const cifs_xattr_handlers[] = {
+ 	&smb3_ntsd_xattr_handler, /* alias for above since avoiding "cifs" */
+ 	&cifs_cifs_ntsd_full_xattr_handler,
+ 	&smb3_ntsd_full_xattr_handler, /* alias for above since avoiding "cifs" */
++	&cifs_posix_xattr_handler,
+ 	NULL
+ };
+-- 
+2.43.0
+

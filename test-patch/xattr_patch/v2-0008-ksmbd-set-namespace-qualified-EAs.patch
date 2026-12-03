@@ -1,0 +1,291 @@
+From e481d3a5d45a7493d02ef84bb5223447c6672663 Mon Sep 17 00:00:00 2001
+Message-ID: <e481d3a5d45a7493d02ef84bb5223447c6672663.1796304945.git.tanze@kylinos.cn>
+In-Reply-To: <cover.1796304945.git.tanze@kylinos.cn>
+References: <cover.1796304945.git.tanze@kylinos.cn>
+From: Ze Tan <tanze@kylinos.cn>
+Date: Thu, 3 Dec 2026 10:55:52 +0800
+Subject: [RFC PATCH v2 08/20] ksmbd: set namespace-qualified EAs
+
+For POSIX v2 opens, accept namespace-qualified wire EA names directly in
+both SET_INFO(FileFullEaInformation) and SMB2_CREATE_EA_BUFFER instead
+of unconditionally prepending "user.".
+
+Validate that POSIX v2 EA names are non-empty, NUL-terminated, within
+XATTR_NAME_MAX, contain a non-empty namespace and attribute separated by
+'.', and consist of valid UTF-8, returning STATUS_INVALID_EA_NAME on
+syntax errors while preserving STATUS_INVALID_PARAMETER for truncated
+buffers.
+
+Block ksmbd internal xattrs (security.NTACL, user.DOSATTRIB, and
+user.DosStream.*) for namespaced opens while keeping smb2_is_private_ea()
+for legacy opens. When removing a POSIX v2 EA, invoke
+ksmbd_vfs_remove_xattr() directly and ignore -ENODATA so deletion is
+case-sensitive, handles zero-length values, and preserves VFS namespace
+permission checks.
+
+Signed-off-by: Ze Tan <tanze@kylinos.cn>
+---
+ fs/smb/server/smb2pdu.c | 154 ++++++++++++++++++++++++++++++++--------
+ 1 file changed, 125 insertions(+), 29 deletions(-)
+
+diff --git a/fs/smb/server/smb2pdu.c b/fs/smb/server/smb2pdu.c
+index fc3350a7735a..2c1b784d5041 100644
+--- a/fs/smb/server/smb2pdu.c
++++ b/fs/smb/server/smb2pdu.c
+@@ -21,6 +21,7 @@
+ #include <linux/timekeeping.h>
+ #include <linux/unaligned.h>
+ #include <linux/vmalloc.h>
++#include <linux/nls.h>
+ 
+ #include "glob.h"
+ #include "../common/smbfsctl.h"
+@@ -3596,9 +3597,62 @@ static bool smb2_is_private_ea(const char *name, size_t name_len)
+ 	return false;
+ }
+ 
++static bool ksmbd_is_private_xattr(const char *name, size_t name_len)
++{
++	if (name_len == XATTR_NAME_SD_LEN &&
++	    !memcmp(name, XATTR_NAME_SD, name_len))
++		return true;
++
++	if (name_len == XATTR_NAME_DOS_ATTRIBUTE_LEN &&
++	    !memcmp(name, XATTR_NAME_DOS_ATTRIBUTE, name_len))
++		return true;
++
++	return name_len >= XATTR_NAME_STREAM_LEN &&
++		!memcmp(name, XATTR_NAME_STREAM, XATTR_NAME_STREAM_LEN);
++}
++
++static int ksmbd_validate_posix_ea_name(const char *name, size_t name_len)
++{
++	const char *separator;
++	size_t offset = 0;
++	unicode_t codepoint;
++	int char_len;
++
++	if (!name_len || name_len > XATTR_NAME_MAX ||
++	    memchr(name, '\0', name_len))
++		return -EINVAL;
++
++	separator = memchr(name, '.', name_len);
++	if (!separator || separator == name || separator == name + name_len - 1)
++		return -EINVAL;
++
++	while (offset < name_len) {
++		char_len = utf8_to_utf32(name + offset, name_len - offset,
++					 &codepoint);
++		if (char_len < 0)
++			return -EINVAL;
++		offset += char_len;
++	}
++
++	return 0;
++}
++
+ static int ksmbd_map_ea_name_to_xattr(const char *ea_name,
+-				      size_t ea_name_len, char *attr_name)
++				      size_t ea_name_len, char *attr_name,
++				      bool namespaced)
+ {
++	int rc;
++
++	if (namespaced) {
++		rc = ksmbd_validate_posix_ea_name(ea_name, ea_name_len);
++		if (rc)
++			return rc;
++
++		memcpy(attr_name, ea_name, ea_name_len);
++		attr_name[ea_name_len] = '\0';
++		return ea_name_len;
++	}
++
+ 	if (ea_name_len > XATTR_NAME_MAX - XATTR_USER_PREFIX_LEN)
+ 		return -EINVAL;
+ 
+@@ -3627,16 +3681,21 @@ static int ksmbd_map_xattr_to_ea_name(const char *name, size_t name_len,
+ /**
+  * smb2_set_ea() - handler for setting extended attributes using set
+  *		info command
++ * @work:	smb work containing request and response buffers
+  * @eabuf:	set info command buffer
+  * @buf_len:	set info command buffer length
+  * @path:	dentry path for get ea
+  * @get_write:	get write access to a mount
++ * @namespaced:	the wire name includes its namespace
+  *
+  * Return:	0 on success, otherwise error
+  */
+-static int smb2_set_ea(struct smb2_ea_info *eabuf, unsigned int buf_len,
+-		       const struct path *path, bool get_write)
++static int smb2_set_ea(struct ksmbd_work *work, struct smb2_ea_info *eabuf,
++		       unsigned int buf_len, const struct path *path,
++		       bool get_write, bool namespaced)
+ {
++	struct smb2_hdr *rsp_hdr = work->next_smb2_rcv_hdr_off ?
++		ksmbd_resp_buf_next(work) : smb_get_msg(work->response_buf);
+ 	const struct mnt_idmap *idmap = mnt_idmap(path->mnt);
+ 	char *attr_name = NULL, *value;
+ 	int rc = 0, attr_name_len;
+@@ -3651,8 +3710,14 @@ static int smb2_set_ea(struct smb2_ea_info *eabuf, unsigned int buf_len,
+ 		return -ENOMEM;
+ 
+ 	do {
+-		if (!eabuf->EaNameLength)
++		if (!eabuf->EaNameLength) {
++			if (namespaced) {
++				rsp_hdr->Status = STATUS_INVALID_EA_NAME;
++				rc = -EINVAL;
++				break;
++			}
+ 			goto next;
++		}
+ 
+ 		/*
+ 		 * The name is EaNameLength bytes and a terminating NUL, with no
+@@ -3662,7 +3727,12 @@ static int smb2_set_ea(struct smb2_ea_info *eabuf, unsigned int buf_len,
+ 		if (eabuf->name[eabuf->EaNameLength] ||
+ 		    strnlen(eabuf->name, eabuf->EaNameLength) !=
+ 		    eabuf->EaNameLength) {
+-			rc = -EBADMSG;
++			if (namespaced) {
++				rsp_hdr->Status = STATUS_INVALID_EA_NAME;
++				rc = -EINVAL;
++			} else {
++				rc = -EBADMSG;
++			}
+ 			break;
+ 		}
+ 
+@@ -3675,12 +3745,18 @@ static int smb2_set_ea(struct smb2_ea_info *eabuf, unsigned int buf_len,
+ 
+ 		attr_name_len = ksmbd_map_ea_name_to_xattr(eabuf->name,
+ 							   eabuf->EaNameLength,
+-							   attr_name);
++							   attr_name,
++							   namespaced);
+ 		if (attr_name_len < 0) {
+-			rc = -EINVAL;
++			if (namespaced)
++				rsp_hdr->Status = STATUS_INVALID_EA_NAME;
++			rc = attr_name_len;
+ 			break;
+ 		}
+-		if (smb2_is_private_ea(eabuf->name, eabuf->EaNameLength)) {
++
++		if (namespaced ?
++		    ksmbd_is_private_xattr(attr_name, attr_name_len) :
++		    smb2_is_private_ea(eabuf->name, eabuf->EaNameLength)) {
+ 			rc = -EACCES;
+ 			break;
+ 		}
+@@ -3688,28 +3764,43 @@ static int smb2_set_ea(struct smb2_ea_info *eabuf, unsigned int buf_len,
+ 		value = (char *)&eabuf->name + eabuf->EaNameLength + 1;
+ 
+ 		if (!eabuf->EaValueLength) {
+-			rc = ksmbd_vfs_casexattr_len(idmap,
+-						     path->dentry,
+-						     attr_name,
+-						     attr_name_len, NULL);
+-
+-			/* delete the EA only when it exists */
+-			if (rc >= 0) {
+-				rc = ksmbd_vfs_remove_xattr(idmap,
+-							    path,
++			if (namespaced) {
++				rc = ksmbd_vfs_remove_xattr(idmap, path,
+ 							    attr_name,
+ 							    get_write);
+-
+-				if (rc < 0) {
++				if (rc == -ENODATA) {
++					rc = 0;
++				} else if (rc < 0) {
+ 					ksmbd_debug(SMB,
+ 						    "remove xattr failed(%d)\n",
+ 						    rc);
+ 					break;
+ 				}
+-			}
++			} else {
++				rc = ksmbd_vfs_casexattr_len(idmap,
++							     path->dentry,
++							     attr_name,
++							     attr_name_len,
++							     NULL);
++
++				/* delete the EA only when it exists */
++				if (rc >= 0) {
++					rc = ksmbd_vfs_remove_xattr(idmap,
++								    path,
++								    attr_name,
++								    get_write);
++
++					if (rc < 0) {
++						ksmbd_debug(SMB,
++							    "remove xattr failed(%d)\n",
++							    rc);
++						break;
++					}
++				}
+ 
+-			/* if the EA doesn't exist, just do nothing. */
+-			rc = 0;
++				/* if the EA doesn't exist, just do nothing. */
++				rc = 0;
++			}
+ 		} else {
+ 			rc = ksmbd_vfs_setxattr(idmap, path, attr_name, value,
+ 						le16_to_cpu(eabuf->EaValueLength),
+@@ -5234,9 +5325,12 @@ int smb2_open(struct ksmbd_work *work)
+ 		created = true;
+ 		idmap = mnt_idmap(path.mnt);
+ 		if (ea_ctx) {
+-			rc = smb2_set_ea(smb2_context_data(ea_ctx),
++			rc = smb2_set_ea(work, smb2_context_data(ea_ctx),
+ 					 le32_to_cpu(ea_ctx->DataLength),
+-					 &path, true);
++					 &path, true,
++					 posix_ctxt &&
++					 conn->posix_ext_version >=
++						SMB2_POSIX_VERSION_2);
+ 			if (rc == -EOPNOTSUPP)
+ 				rc = 0;
+ 			else if (rc)
+@@ -5947,7 +6041,7 @@ int smb2_open(struct ksmbd_work *work)
+ 			rc = ksmbd_iov_pin_rsp(work, (void *)rsp, iov_len);
+ 	}
+ 	if (rc) {
+-		if (rc == -EINVAL)
++		if (rc == -EINVAL && !rsp->hdr.Status)
+ 			rsp->hdr.Status = STATUS_INVALID_PARAMETER;
+ 		else if (rc == -EBADMSG)
+ 			rsp->hdr.Status = STATUS_EA_LIST_INCONSISTENT;
+@@ -9543,8 +9637,11 @@ static int smb2_set_info_file(struct ksmbd_work *work, struct ksmbd_file *fp,
+ 		if (buf_len < sizeof(struct smb2_ea_info))
+ 			return -EMSGSIZE;
+ 
+-		return smb2_set_ea((struct smb2_ea_info *)buffer,
+-				   buf_len, &fp->filp->f_path, true);
++		return smb2_set_ea(work, (struct smb2_ea_info *)buffer,
++				   buf_len, &fp->filp->f_path, true,
++				   fp->is_posix_ctxt &&
++				   work->conn->posix_ext_version >=
++					SMB2_POSIX_VERSION_2);
+ 	}
+ 	case FILE_POSITION_INFORMATION:
+ 	{
+@@ -9675,8 +9772,7 @@ int smb2_set_info(struct ksmbd_work *work)
+ 	if (rc == -EACCES || rc == -EPERM || rc == -EXDEV) {
+ 		if (!rsp->hdr.Status)
+ 			rsp->hdr.Status = STATUS_ACCESS_DENIED;
+-	}
+-	else if (rc == -EINVAL)
++	} else if (rc == -EINVAL && !rsp->hdr.Status)
+ 		rsp->hdr.Status = STATUS_INVALID_PARAMETER;
+ 	else if (rc == -EBADMSG)
+ 		rsp->hdr.Status = STATUS_EA_LIST_INCONSISTENT;
+-- 
+2.43.0
+

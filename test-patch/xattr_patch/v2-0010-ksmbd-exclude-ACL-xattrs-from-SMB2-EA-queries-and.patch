@@ -1,0 +1,184 @@
+From de0ac8390abbfa74d9ed01a1bfd1ee3a2d8f191d Mon Sep 17 00:00:00 2001
+Message-ID: <de0ac8390abbfa74d9ed01a1bfd1ee3a2d8f191d.1796304945.git.tanze@kylinos.cn>
+In-Reply-To: <cover.1796304945.git.tanze@kylinos.cn>
+References: <cover.1796304945.git.tanze@kylinos.cn>
+From: Ze Tan <tanze@kylinos.cn>
+Date: Thu, 3 Dec 2026 16:02:18 +0800
+Subject: [RFC PATCH v2 10/20] ksmbd: exclude ACL xattrs from SMB2 EA queries
+ and sets
+
+POSIX v2 opens expose namespace-qualified xattrs through
+FileFullEaInformation. Linux filesystems list POSIX ACLs as
+system.posix_acl_access and system.posix_acl_default, and XFS also lists
+its backing trusted.SGI_ACL_FILE and trusted.SGI_ACL_DEFAULT attributes
+for CAP_SYS_ADMIN callers. Calling vfs_getxattr() on POSIX ACL names
+returns -EOPNOTSUPP, which caused smb2_get_ea() to abort EA enumeration
+with STATUS_INVALID_HANDLE.
+
+Skip POSIX ACL and XFS internal ACL xattrs when enumerating EAs, reject
+named POSIX v2 EA queries and set/remove requests for them with
+STATUS_NOT_SUPPORTED, skip other -EOPNOTSUPP entries during full
+enumeration, and map EA query and set errors to matching SMB2 status
+codes instead of STATUS_INVALID_HANDLE or STATUS_INVALID_INFO_CLASS.
+
+Signed-off-by: Ze Tan <tanze@kylinos.cn>
+---
+ fs/smb/server/smb2pdu.c | 67 +++++++++++++++++++++++++++++++++++++++--
+ fs/smb/server/xattr.h   | 14 +++++++++
+ 2 files changed, 78 insertions(+), 3 deletions(-)
+
+diff --git a/fs/smb/server/smb2pdu.c b/fs/smb/server/smb2pdu.c
+index f5e28cc04ae6..9d94010a24ab 100644
+--- a/fs/smb/server/smb2pdu.c
++++ b/fs/smb/server/smb2pdu.c
+@@ -3611,6 +3611,24 @@ static bool ksmbd_is_private_xattr(const char *name, size_t name_len)
+ 		!memcmp(name, XATTR_NAME_STREAM, XATTR_NAME_STREAM_LEN);
+ }
+ 
++static bool ksmbd_is_acl_xattr(const char *name, size_t name_len)
++{
++	if (name_len == XATTR_NAME_POSIX_ACL_ACCESS_LEN &&
++	    !memcmp(name, XATTR_NAME_POSIX_ACL_ACCESS, name_len))
++		return true;
++
++	if (name_len == XATTR_NAME_POSIX_ACL_DEFAULT_LEN &&
++	    !memcmp(name, XATTR_NAME_POSIX_ACL_DEFAULT, name_len))
++		return true;
++
++	if (name_len == XATTR_NAME_XFS_ACL_FILE_LEN &&
++	    !memcmp(name, XATTR_NAME_XFS_ACL_FILE, name_len))
++		return true;
++
++	return name_len == XATTR_NAME_XFS_ACL_DEFAULT_LEN &&
++		!memcmp(name, XATTR_NAME_XFS_ACL_DEFAULT, name_len);
++}
++
+ static int ksmbd_validate_posix_ea_name(const char *name, size_t name_len)
+ {
+ 	const char *separator;
+@@ -3668,7 +3686,8 @@ static int ksmbd_map_xattr_to_ea_name(const char *name, size_t name_len,
+ {
+ 	int rc;
+ 
+-	if (ksmbd_is_private_xattr(name, name_len))
++	if (ksmbd_is_private_xattr(name, name_len) ||
++	    ksmbd_is_acl_xattr(name, name_len))
+ 		return 0;
+ 
+ 	if (namespaced) {
+@@ -3776,6 +3795,11 @@ static int smb2_set_ea(struct ksmbd_work *work, struct smb2_ea_info *eabuf,
+ 			break;
+ 		}
+ 
++		if (namespaced && ksmbd_is_acl_xattr(attr_name, attr_name_len)) {
++			rc = -EOPNOTSUPP;
++			break;
++		}
++
+ 		value = (char *)&eabuf->name + eabuf->EaNameLength + 1;
+ 
+ 		if (!eabuf->EaValueLength) {
+@@ -7360,6 +7384,31 @@ static int smb2_get_info_file_pipe(struct ksmbd_session *sess,
+ 	return rc;
+ }
+ 
++static void smb2_set_ea_err_status(struct smb2_query_info_rsp *rsp, int err)
++{
++	switch (err) {
++	case -EOPNOTSUPP:
++		rsp->hdr.Status = STATUS_NOT_SUPPORTED;
++		break;
++	case -EPERM:
++	case -EACCES:
++		rsp->hdr.Status = STATUS_ACCESS_DENIED;
++		break;
++	case -ENOMEM:
++		rsp->hdr.Status = STATUS_INSUFFICIENT_RESOURCES;
++		break;
++	case -EIO:
++		rsp->hdr.Status = STATUS_UNEXPECTED_IO_ERROR;
++		break;
++	case -EINVAL:
++		rsp->hdr.Status = STATUS_INVALID_PARAMETER;
++		break;
++	default:
++		rsp->hdr.Status = STATUS_INVALID_HANDLE;
++		break;
++	}
++}
++
+ /**
+  * smb2_get_ea() - handler for smb2 get extended attribute command
+  * @work:	smb work containing query info command buffer
+@@ -7412,6 +7461,12 @@ static int smb2_get_ea(struct ksmbd_work *work, struct ksmbd_file *fp,
+ 			rsp->hdr.Status = STATUS_INVALID_EA_NAME;
+ 			return -EINVAL;
+ 		}
++
++		if (namespaced &&
++		    ksmbd_is_acl_xattr(ea_req->name, ea_req->EaNameLength)) {
++			rsp->hdr.Status = STATUS_NOT_SUPPORTED;
++			return -EOPNOTSUPP;
++		}
+ 	} else {
+ 		/* need to send all EAs, if no specific EA is requested*/
+ 		if (le32_to_cpu(req->Flags) & SL_RETURN_SINGLE_ENTRY)
+@@ -7429,7 +7484,7 @@ static int smb2_get_ea(struct ksmbd_work *work, struct ksmbd_file *fp,
+ 
+ 	rc = ksmbd_vfs_listxattr(path->dentry, &xattr_list);
+ 	if (rc < 0) {
+-		rsp->hdr.Status = STATUS_INVALID_HANDLE;
++		smb2_set_ea_err_status(rsp, rc);
+ 		goto out;
+ 	} else if (!rc) { /* there is no EA in the file */
+ 		ksmbd_debug(SMB, "no ea data in the file\n");
+@@ -7476,9 +7531,11 @@ static int smb2_get_ea(struct ksmbd_work *work, struct ksmbd_file *fp,
+ 					       name, &buf);
+ 		if (value_len == -ENODATA)
+ 			continue;
++		if (value_len == -EOPNOTSUPP && !req->InputBufferLength)
++			continue;
+ 		if (value_len < 0) {
+ 			rc = value_len;
+-			rsp->hdr.Status = STATUS_INVALID_HANDLE;
++			smb2_set_ea_err_status(rsp, rc);
+ 			goto out;
+ 		}
+ 		if (!value_len && !fp->is_posix_ctxt)
+@@ -9827,6 +9884,10 @@ int smb2_set_info(struct ksmbd_work *work)
+ 		rsp->hdr.Status = STATUS_INVALID_HANDLE;
+ 	else if (rc == -EEXIST)
+ 		rsp->hdr.Status = STATUS_OBJECT_NAME_COLLISION;
++	else if (rc == -EOPNOTSUPP &&
++		 req->InfoType == SMB2_O_INFO_FILE &&
++		 req->FileInfoClass == FILE_FULL_EA_INFORMATION)
++		rsp->hdr.Status = STATUS_NOT_SUPPORTED;
+ 	else if (rsp->hdr.Status == 0 || rc == -EOPNOTSUPP)
+ 		rsp->hdr.Status = STATUS_INVALID_INFO_CLASS;
+ 	smb2_set_err_rsp(work);
+diff --git a/fs/smb/server/xattr.h b/fs/smb/server/xattr.h
+index 505101a8104c..9a8a7685ae0e 100644
+--- a/fs/smb/server/xattr.h
++++ b/fs/smb/server/xattr.h
+@@ -119,4 +119,18 @@ struct xattr_ntacl {
+ #define XATTR_NAME_SD_LEN	\
+ 		(sizeof(XATTR_SECURITY_PREFIX SD_PREFIX) - 1)
+ 
++/* POSIX ACL XATTRS */
++#define XATTR_NAME_POSIX_ACL_ACCESS_LEN		\
++		(sizeof(XATTR_NAME_POSIX_ACL_ACCESS) - 1)
++#define XATTR_NAME_POSIX_ACL_DEFAULT_LEN	\
++		(sizeof(XATTR_NAME_POSIX_ACL_DEFAULT) - 1)
++
++/* XFS INTERNAL ACL XATTRS */
++#define XATTR_NAME_XFS_ACL_FILE		(XATTR_TRUSTED_PREFIX "SGI_ACL_FILE")
++#define XATTR_NAME_XFS_ACL_FILE_LEN	(sizeof(XATTR_NAME_XFS_ACL_FILE) - 1)
++#define XATTR_NAME_XFS_ACL_DEFAULT	\
++		(XATTR_TRUSTED_PREFIX "SGI_ACL_DEFAULT")
++#define XATTR_NAME_XFS_ACL_DEFAULT_LEN	\
++		(sizeof(XATTR_NAME_XFS_ACL_DEFAULT) - 1)
++
+ #endif /* __XATTR_H__ */
+-- 
+2.43.0
+

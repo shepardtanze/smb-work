@@ -1,0 +1,123 @@
+From 9ca715727d3f21dadf18cd3e672bf1536cfebdd7 Mon Sep 17 00:00:00 2001
+Message-ID: <9ca715727d3f21dadf18cd3e672bf1536cfebdd7.1796304945.git.tanze@kylinos.cn>
+In-Reply-To: <cover.1796304945.git.tanze@kylinos.cn>
+References: <cover.1796304945.git.tanze@kylinos.cn>
+From: Ze Tan <tanze@kylinos.cn>
+Date: Thu, 10 Sep 2026 11:45:58 +0800
+Subject: [RFC PATCH v2 18/20] smb: client: parse namespace-qualified EAs
+
+Preserve POSIX v2 EA names returned by the server and validate them
+before listxattr exposes them. Add user. only for v1 responses.
+
+Signed-off-by: Ze Tan <tanze@kylinos.cn>
+---
+ fs/smb/client/cifsfs.h  |  1 +
+ fs/smb/client/smb2ops.c | 33 ++++++++++++++++++++++-----------
+ fs/smb/client/xattr.c   |  2 +-
+ 3 files changed, 24 insertions(+), 12 deletions(-)
+
+diff --git a/fs/smb/client/cifsfs.h b/fs/smb/client/cifsfs.h
+index e54d3798eb2f..00c5ace0374e 100644
+--- a/fs/smb/client/cifsfs.h
++++ b/fs/smb/client/cifsfs.h
+@@ -136,6 +136,7 @@ int cifs_symlink(const struct mnt_idmap *idmap, struct inode *inode,
+ 
+ #ifdef CONFIG_CIFS_XATTR
+ extern const struct xattr_handler * const cifs_xattr_handlers[];
++bool cifs_valid_posix_ea_name(const char *name, size_t name_len);
+ ssize_t cifs_listxattr(struct dentry *direntry, char *data, size_t buf_size);
+ #else
+ # define cifs_xattr_handlers NULL
+diff --git a/fs/smb/client/smb2ops.c b/fs/smb/client/smb2ops.c
+index 83d7d7412fee..b545f4b62603 100644
+--- a/fs/smb/client/smb2ops.c
++++ b/fs/smb/client/smb2ops.c
+@@ -1078,13 +1078,13 @@ static void smb2_reuse_inode_lease(struct cifs_tcon *tcon,
+ static ssize_t
+ move_smb2_ea_to_cifs(char *dst, size_t dst_size,
+ 		     struct smb2_file_full_ea_info *src, size_t src_size,
+-		     const unsigned char *ea_name)
++		     const unsigned char *ea_name, bool namespaced)
+ {
+ 	int rc = 0;
+ 	unsigned int ea_name_len = ea_name ? strlen(ea_name) : 0;
+ 	char *name, *value;
+ 	size_t buf_size = dst_size;
+-	size_t name_len, value_len, user_name_len;
++	size_t name_len, value_len, local_name_len, prefix_len;
+ 	u32 next_off;
+ 
+ 	while (src_size >= sizeof(*src)) {
+@@ -1103,6 +1103,12 @@ move_smb2_ea_to_cifs(char *dst, size_t dst_size,
+ 
+ 		name = &src->ea_data[0];
+ 		value = &src->ea_data[src->ea_name_length + 1];
++		if (namespaced &&
++		    (name[name_len] != '\0' ||
++		     !cifs_valid_posix_ea_name(name, name_len))) {
++			rc = -EIO;
++			goto out;
++		}
+ 
+ 		if (ea_name) {
+ 			if (ea_name_len == name_len &&
+@@ -1118,21 +1124,23 @@ move_smb2_ea_to_cifs(char *dst, size_t dst_size,
+ 				goto out;
+ 			}
+ 		} else {
+-			/* 'user.' plus a terminating null */
+-			user_name_len = 5 + 1 + name_len;
++			prefix_len = namespaced ? 0 : XATTR_USER_PREFIX_LEN;
++			local_name_len = prefix_len + name_len + 1;
+ 
+ 			if (buf_size == 0) {
+ 				/* skip copy - calc size only */
+-				rc += user_name_len;
+-			} else if (dst_size >= user_name_len) {
+-				dst_size -= user_name_len;
+-				memcpy(dst, "user.", 5);
+-				dst += 5;
++				rc += local_name_len;
++			} else if (dst_size >= local_name_len) {
++				dst_size -= local_name_len;
++				if (prefix_len) {
++					memcpy(dst, XATTR_USER_PREFIX, prefix_len);
++					dst += prefix_len;
++				}
+ 				memcpy(dst, src->ea_data, name_len);
+ 				dst += name_len;
+ 				*dst = 0;
+ 				++dst;
+-				rc += user_name_len;
++				rc += local_name_len;
+ 			} else {
+ 				/* stop before overrun buffer */
+ 				rc = -ERANGE;
+@@ -1211,7 +1219,10 @@ smb2_query_eas(const unsigned int xid, struct cifs_tcon *tcon,
+ 	info = (struct smb2_file_full_ea_info *)(
+ 			le16_to_cpu(rsp->OutputBufferOffset) + (char *)rsp);
+ 	rc = move_smb2_ea_to_cifs(ea_data, buf_size, info,
+-			le32_to_cpu(rsp->OutputBufferLength), ea_name);
++			le32_to_cpu(rsp->OutputBufferLength), ea_name,
++			tcon->posix_extensions &&
++			tcon->ses->server->posix_ext_version >=
++				SMB2_POSIX_VERSION_2);
+ 
+  qeas_exit:
+ 	free_rsp_buf(buftype, rsp_iov.iov_base);
+diff --git a/fs/smb/client/xattr.c b/fs/smb/client/xattr.c
+index 8c4658d06bc5..791e0d97eea2 100644
+--- a/fs/smb/client/xattr.c
++++ b/fs/smb/client/xattr.c
+@@ -40,7 +40,7 @@ enum { XATTR_USER, XATTR_CIFS_ACL, XATTR_ACL_ACCESS, XATTR_ACL_DEFAULT,
+ 	XATTR_CIFS_NTSD_SACL, XATTR_CIFS_NTSD_OWNER,
+ 	XATTR_CIFS_NTSD, XATTR_CIFS_NTSD_FULL, XATTR_OS2, XATTR_POSIX };
+ 
+-static bool cifs_valid_posix_ea_name(const char *name, size_t name_len)
++bool cifs_valid_posix_ea_name(const char *name, size_t name_len)
+ {
+ 	const char *separator;
+ 	size_t offset = 0;
+-- 
+2.43.0
+

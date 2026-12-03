@@ -1,0 +1,173 @@
+From 7c23ee31c5ba0bd14ab564957e903b84695f8a3f Mon Sep 17 00:00:00 2001
+Message-ID: <7c23ee31c5ba0bd14ab564957e903b84695f8a3f.1796304945.git.tanze@kylinos.cn>
+In-Reply-To: <cover.1796304945.git.tanze@kylinos.cn>
+References: <cover.1796304945.git.tanze@kylinos.cn>
+From: Ze Tan <tanze@kylinos.cn>
+Date: Thu, 3 Dec 2026 16:30:35 +0800
+Subject: [RFC PATCH v2 12/20] ksmbd: enforce SD permissions before modifying
+ ACLs
+
+Require FILE_WRITE_OWNER_LE for OWNER_SECINFO/GROUP_SECINFO and
+FILE_WRITE_DAC_LE for DACL_SECINFO in smb2_set_info_sec(), and pass the
+full AdditionalInformation mask to set_info_sec() so only requested
+attributes (ATTR_UID, ATTR_GID, ATTR_MODE, and POSIX ACLs) are updated.
+
+Before removing or replacing on-disk POSIX ACLs, validate ownership and
+mode permissions under inode_lock() with may_setattr() and
+setattr_prepare() so unauthorized chown/chgrp/chmod attempts fail cleanly
+without altering existing ACLs.
+
+Signed-off-by: Ze Tan <tanze@kylinos.cn>
+---
+ fs/smb/server/smb2pdu.c | 13 ++++++++--
+ fs/smb/server/smbacl.c  | 53 ++++++++++++++++++++++++++++-------------
+ fs/smb/server/smbacl.h  |  3 +--
+ 3 files changed, 48 insertions(+), 21 deletions(-)
+
+diff --git a/fs/smb/server/smb2pdu.c b/fs/smb/server/smb2pdu.c
+index 98abe7f65414..4f670263fff2 100644
+--- a/fs/smb/server/smb2pdu.c
++++ b/fs/smb/server/smb2pdu.c
+@@ -4192,7 +4192,8 @@ static int smb2_create_sd_buffer(struct ksmbd_work *work,
+ 	/* parse_sec_desc() refuses a length shorter than the SD header */
+ 	pntsd = smb2_context_data(context);
+ 	return set_info_sec(work->conn, work->tcon, path, pntsd,
+-			    le32_to_cpu(context->DataLength), true, true, true);
++			    le32_to_cpu(context->DataLength), true, true,
++			    OWNER_SECINFO | GROUP_SECINFO | DACL_SECINFO);
+ }
+ 
+ static int ksmbd_acls_fattr(struct smb_fattr *fattr,
+@@ -9772,10 +9773,18 @@ static int smb2_set_info_sec(struct ksmbd_file *fp, int addition_info,
+ 	if (!(fp->daccess & (FILE_WRITE_DAC_LE | FILE_WRITE_OWNER_LE)))
+ 		return -EACCES;
+ 
++	if ((addition_info & (OWNER_SECINFO | GROUP_SECINFO)) &&
++	    !(fp->daccess & FILE_WRITE_OWNER_LE))
++		return -EACCES;
++
++	if ((addition_info & DACL_SECINFO) &&
++	    !(fp->daccess & FILE_WRITE_DAC_LE))
++		return -EACCES;
++
+ 	return set_info_sec(fp->conn, fp->tcon, &fp->filp->f_path, pntsd,
+ 			buf_len, false,
+ 			fp->conn->dialect == SMB311_PROT_ID && fp->is_posix_ctxt,
+-			addition_info & DACL_SECINFO);
++			addition_info);
+ }
+ 
+ /**
+diff --git a/fs/smb/server/smbacl.c b/fs/smb/server/smbacl.c
+index 25a7e3c5e664..58a72e72b265 100644
+--- a/fs/smb/server/smbacl.c
++++ b/fs/smb/server/smbacl.c
+@@ -1461,8 +1461,7 @@ static unsigned int smb_parent_derived_rights(struct ksmbd_conn *conn,
+ 
+ int set_info_sec(struct ksmbd_conn *conn, struct ksmbd_tree_connect *tcon,
+ 		 const struct path *path, struct smb_ntsd *pntsd, int ntsd_len,
+-		 bool type_check, bool posix_open,
+-		 bool dacl_requested)
++		 bool type_check, bool posix_open, int addition_info)
+ {
+ 	int rc;
+ 	struct ksmbd_sd *sd = NULL;
+@@ -1472,7 +1471,8 @@ int set_info_sec(struct ksmbd_conn *conn, struct ksmbd_tree_connect *tcon,
+ 	struct smb_fattr fattr = {{0}};
+ 	struct inode *inode = d_inode(path->dentry);
+ 	const struct mnt_idmap *idmap = mnt_idmap(path->mnt);
+-	struct iattr newattrs;
++	struct iattr newattrs = { .ia_valid = ATTR_CTIME };
++	bool dacl_requested = addition_info & DACL_SECINFO;
+ 
+ 	fattr.cf_uid = INVALID_UID;
+ 	fattr.cf_gid = INVALID_GID;
+@@ -1503,30 +1503,48 @@ int set_info_sec(struct ksmbd_conn *conn, struct ksmbd_tree_connect *tcon,
+ 			goto out;
+ 	}
+ 
+-	newattrs.ia_valid = ATTR_CTIME;
+-	if (!uid_eq(fattr.cf_uid, INVALID_UID)) {
++	if ((addition_info & OWNER_SECINFO) &&
++	    !uid_eq(fattr.cf_uid, INVALID_UID)) {
+ 		newattrs.ia_valid |= ATTR_UID;
+ 		newattrs.ia_uid = fattr.cf_uid;
+ 	}
+-	if (!gid_eq(fattr.cf_gid, INVALID_GID)) {
++	if ((addition_info & GROUP_SECINFO) &&
++	    !gid_eq(fattr.cf_gid, INVALID_GID)) {
+ 		newattrs.ia_valid |= ATTR_GID;
+ 		newattrs.ia_gid = fattr.cf_gid;
+ 	}
+-	newattrs.ia_valid |= ATTR_MODE;
+-	if (fattr.cf_posix_mode)
+-		newattrs.ia_mode = (inode->i_mode & ~07777) |
+-				   (fattr.cf_mode & 07777);
+-	else
+-		newattrs.ia_mode = (inode->i_mode & ~0777) |
+-				   (fattr.cf_mode & 0777);
+-
+-	ksmbd_vfs_remove_acl_xattrs(idmap, path);
++	if (dacl_requested) {
++		newattrs.ia_valid |= ATTR_MODE;
++		if (fattr.cf_posix_mode)
++			newattrs.ia_mode = (inode->i_mode & ~07777) |
++					   (fattr.cf_mode & 07777);
++		else
++			newattrs.ia_mode = (inode->i_mode & ~0777) |
++					   (fattr.cf_mode & 0777);
++	}
++
++	/*
++	 * Validate ownership and mode permissions before mutating any POSIX
++	 * ACLs on disk so an unauthorized request fails cleanly.
++	 */
++	inode_lock(inode);
++	rc = may_setattr(idmap, inode, newattrs.ia_valid);
++	if (!rc)
++		rc = setattr_prepare(idmap, path->dentry, &newattrs);
++	inode_unlock(inode);
++	if (rc)
++		goto out;
++
++	if (dacl_requested)
++		ksmbd_vfs_remove_acl_xattrs(idmap, path);
++
+ 	rc = mnt_want_write(path->mnt);
+ 	if (rc)
+ 		goto out;
+ 
+ 	/* Update posix acls */
+-	if (IS_ENABLED(CONFIG_FS_POSIX_ACL) && fattr.cf_dacls) {
++	if (dacl_requested && IS_ENABLED(CONFIG_FS_POSIX_ACL) &&
++	    fattr.cf_dacls) {
+ 		rc = set_posix_acl(idmap, path->dentry,
+ 				   ACL_TYPE_ACCESS, fattr.cf_acls);
+ 		if (rc < 0)
+@@ -1535,7 +1553,8 @@ int set_info_sec(struct ksmbd_conn *conn, struct ksmbd_tree_connect *tcon,
+ 				    rc);
+ 		if (S_ISDIR(inode->i_mode) && fattr.cf_dacls) {
+ 			rc = set_posix_acl(idmap, path->dentry,
+-					   ACL_TYPE_DEFAULT, fattr.cf_dacls);
++					   ACL_TYPE_DEFAULT,
++					   fattr.cf_dacls);
+ 			if (rc)
+ 				ksmbd_debug(SMB,
+ 					    "Set posix acl(ACL_TYPE_DEFAULT) failed, rc : %d\n",
+diff --git a/fs/smb/server/smbacl.h b/fs/smb/server/smbacl.h
+index b14bbae6ab48..3ac94aefc60c 100644
+--- a/fs/smb/server/smbacl.h
++++ b/fs/smb/server/smbacl.h
+@@ -107,8 +107,7 @@ int smb_check_perm_dacl(struct ksmbd_conn *conn, const struct path *path,
+ 			bool authenticated, bool strict);
+ int set_info_sec(struct ksmbd_conn *conn, struct ksmbd_tree_connect *tcon,
+ 		 const struct path *path, struct smb_ntsd *pntsd, int ntsd_len,
+-		 bool type_check, bool posix_open,
+-		 bool dacl_requested);
++		 bool type_check, bool posix_open, int addition_info);
+ void id_to_sid(unsigned int cid, uint sidtype, struct smb_sid *ssid);
+ void ksmbd_init_domain(u32 *sub_auth);
+ 
+-- 
+2.43.0
+

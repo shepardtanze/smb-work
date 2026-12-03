@@ -1,0 +1,71 @@
+From 133d8039b42dd44d92a9c9c75578fbb6daeda8d8 Mon Sep 17 00:00:00 2001
+Message-ID: <133d8039b42dd44d92a9c9c75578fbb6daeda8d8.1796304945.git.tanze@kylinos.cn>
+In-Reply-To: <cover.1796304945.git.tanze@kylinos.cn>
+References: <cover.1796304945.git.tanze@kylinos.cn>
+From: Ze Tan <tanze@kylinos.cn>
+Date: Wed, 2 Dec 2026 17:15:44 +0800
+Subject: [RFC PATCH v2 11/20] ksmbd: advertise POSIX extension v2
+
+Now that namespace-qualified EA sets, queries, enumeration, and ACL
+xattr exclusions are in place, recognize SMB2_POSIX_TAG_V2 as the
+preferred version in decode_posix_ctxt() and return the negotiated tag
+in build_posix_ctxt().
+
+Signed-off-by: Ze Tan <tanze@kylinos.cn>
+---
+ fs/smb/server/smb2pdu.c | 19 ++++++++++++++-----
+ 1 file changed, 14 insertions(+), 5 deletions(-)
+
+diff --git a/fs/smb/server/smb2pdu.c b/fs/smb/server/smb2pdu.c
+index 9d94010a24ab..98abe7f65414 100644
+--- a/fs/smb/server/smb2pdu.c
++++ b/fs/smb/server/smb2pdu.c
+@@ -1529,12 +1529,16 @@ static void build_sign_cap_ctxt(struct smb2_signing_capabilities *pneg_ctxt,
+ 	pneg_ctxt->SigningAlgorithms[0] = sign_algo;
+ }
+ 
+-static void build_posix_ctxt(struct smb2_posix_neg_context *pneg_ctxt)
++static void build_posix_ctxt(struct smb2_posix_neg_context *pneg_ctxt,
++			     u8 version)
+ {
++	const char *tag = version == SMB2_POSIX_VERSION_2 ?
++		SMB2_POSIX_TAG_V2 : SMB2_POSIX_TAG_V1;
++
+ 	pneg_ctxt->ContextType = SMB2_POSIX_EXTENSIONS_AVAILABLE;
+ 	pneg_ctxt->DataLength = cpu_to_le16(POSIX_CTXT_DATA_LEN);
+ 	pneg_ctxt->Reserved = 0;
+-	memcpy(pneg_ctxt->Name, SMB2_POSIX_TAG_V1, SMB2_POSIX_TAG_LEN);
++	memcpy(pneg_ctxt->Name, tag, SMB2_POSIX_TAG_LEN);
+ }
+ 
+ static unsigned int assemble_neg_contexts(struct ksmbd_conn *conn,
+@@ -1594,7 +1598,8 @@ static unsigned int assemble_neg_contexts(struct ksmbd_conn *conn,
+ 		ksmbd_debug(SMB,
+ 			    "assemble SMB2_POSIX_EXTENSIONS_AVAILABLE context\n");
+ 		build_posix_ctxt((struct smb2_posix_neg_context *)
+-				 (pneg_ctxt + ctxt_size));
++				 (pneg_ctxt + ctxt_size),
++				 conn->posix_ext_version);
+ 		neg_ctxt_cnt++;
+ 		ctxt_size += sizeof(struct smb2_posix_neg_context);
+ 	}
+@@ -1843,10 +1848,14 @@ static __le32 decode_posix_ctxt(struct ksmbd_conn *conn,
+ 	for (i = 0; i < len; i += SMB2_POSIX_TAG_LEN) {
+ 		const u8 *tag = (const u8 *)pctx + sizeof(*pctx) + i;
+ 
+-		if (!memcmp(tag, SMB2_POSIX_TAG_V1, SMB2_POSIX_TAG_LEN)) {
+-			conn->posix_ext_version = SMB2_POSIX_VERSION_1;
++		if (!memcmp(tag, SMB2_POSIX_TAG_V2, SMB2_POSIX_TAG_LEN)) {
++			conn->posix_ext_version = SMB2_POSIX_VERSION_2;
+ 			break;
+ 		}
++
++		if (!conn->posix_ext_version &&
++		    !memcmp(tag, SMB2_POSIX_TAG_V1, SMB2_POSIX_TAG_LEN))
++			conn->posix_ext_version = SMB2_POSIX_VERSION_1;
+ 	}
+ 
+ 	if (conn->posix_ext_version)
+-- 
+2.43.0
+

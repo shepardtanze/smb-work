@@ -1,0 +1,87 @@
+From 62883c26cf74a6c044204ac2ea27c3ecba90524f Mon Sep 17 00:00:00 2001
+Message-ID: <62883c26cf74a6c044204ac2ea27c3ecba90524f.1796304945.git.tanze@kylinos.cn>
+In-Reply-To: <cover.1796304945.git.tanze@kylinos.cn>
+References: <cover.1796304945.git.tanze@kylinos.cn>
+From: Ze Tan <tanze@kylinos.cn>
+Date: Thu, 3 Dec 2026 16:30:36 +0800
+Subject: [RFC PATCH v2 13/20] ksmbd: support Unix well-known SIDs in
+ sid_to_id()
+
+Commit fbe0bb2b75eb ("ksmbd: validate SID namespace before mapping IDs")
+restricted sid_to_id() owner lookups to server_conf.domain_sid and group
+lookups to S-1-22-2-<gid>. This rejects MS NFS/Apple well-known Unix SIDs
+sent by clients using idsfromsid (S-1-5-88-1-<uid>, S-1-5-88-2-<gid>) as
+well as S-1-22-1-<uid> emitted by ksmbd itself, silently dropping
+ownership updates.
+
+Add sid_has_prefix() to accept server_conf.domain_sid, S-1-22-1-<uid>,
+and S-1-5-88-1-<uid> for owner SIDs, and S-1-22-2-<gid> and
+S-1-5-88-2-<gid> for group SIDs while preserving strict prefix and
+subauthority count validation.
+
+Signed-off-by: Ze Tan <tanze@kylinos.cn>
+---
+ fs/smb/server/smbacl.c | 29 ++++++++++++++++++++---------
+ 1 file changed, 20 insertions(+), 9 deletions(-)
+
+diff --git a/fs/smb/server/smbacl.c b/fs/smb/server/smbacl.c
+index 58a72e72b265..2d06cafbc878 100644
+--- a/fs/smb/server/smbacl.c
++++ b/fs/smb/server/smbacl.c
+@@ -250,11 +250,17 @@ void id_to_sid(unsigned int cid, uint sidtype, struct smb_sid *ssid)
+ 	ssid->num_subauth++;
+ }
+ 
++static bool sid_has_prefix(const struct smb_sid *psid,
++			   const struct smb_sid *prefix)
++{
++	return psid->num_subauth == prefix->num_subauth + 1 &&
++	       !compare_sids(psid, prefix);
++}
++
+ static int sid_to_id(const struct mnt_idmap *idmap,
+ 		     const struct smb_sid *psid, uint sidtype,
+ 		     struct smb_fattr *fattr)
+ {
+-	const struct smb_sid *sid_prefix;
+ 	int rc = -EINVAL;
+ 
+ 	/*
+@@ -276,10 +282,13 @@ static int sid_to_id(const struct mnt_idmap *idmap,
+ 		kuid_t uid;
+ 		uid_t id;
+ 
+-		/* Only the server domain RID has a local uid representation. */
+-		sid_prefix = &server_conf.domain_sid;
+-		if (psid->num_subauth != sid_prefix->num_subauth + 1 ||
+-		    compare_sids(psid, sid_prefix))
++		/*
++		 * Local uids are represented by the server domain RID,
++		 * S-1-22-1-<uid>, or MS NFS/Apple style S-1-5-88-1-<uid>.
++		 */
++		if (!sid_has_prefix(psid, &server_conf.domain_sid) &&
++		    !sid_has_prefix(psid, &sid_unix_users) &&
++		    !sid_has_prefix(psid, &sid_unix_NFS_users))
+ 			return -EINVAL;
+ 
+ 		id = le32_to_cpu(psid->sub_auth[psid->num_subauth - 1]);
+@@ -293,10 +302,12 @@ static int sid_to_id(const struct mnt_idmap *idmap,
+ 		kgid_t gid;
+ 		gid_t id;
+ 
+-		/* Local gids are represented by S-1-22-2-<gid>. */
+-		sid_prefix = &sid_unix_groups;
+-		if (psid->num_subauth != sid_prefix->num_subauth + 1 ||
+-		    compare_sids(psid, sid_prefix))
++		/*
++		 * Local gids are represented by S-1-22-2-<gid> or
++		 * MS NFS/Apple style S-1-5-88-2-<gid>.
++		 */
++		if (!sid_has_prefix(psid, &sid_unix_groups) &&
++		    !sid_has_prefix(psid, &sid_unix_NFS_groups))
+ 			return -EINVAL;
+ 
+ 		id = le32_to_cpu(psid->sub_auth[psid->num_subauth - 1]);
+-- 
+2.43.0
+

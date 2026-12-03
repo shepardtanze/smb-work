@@ -1,0 +1,101 @@
+From 176573265e6b490eaa258102f5718782fc1f1ef4 Mon Sep 17 00:00:00 2001
+Message-ID: <176573265e6b490eaa258102f5718782fc1f1ef4.1796304945.git.tanze@kylinos.cn>
+In-Reply-To: <cover.1796304945.git.tanze@kylinos.cn>
+References: <cover.1796304945.git.tanze@kylinos.cn>
+From: Ze Tan <tanze@kylinos.cn>
+Date: Thu, 10 Sep 2026 11:37:28 +0800
+Subject: [RFC PATCH v2 09/20] ksmbd: query namespace-qualified EAs
+
+Return full xattr names for POSIX v2 opens and match requested
+names exactly. Keep the v1 user namespace translation.
+
+Signed-off-by: Ze Tan <tanze@kylinos.cn>
+---
+ fs/smb/server/smb2pdu.c | 41 +++++++++++++++++++++++++++++++++++++----
+ 1 file changed, 37 insertions(+), 4 deletions(-)
+
+diff --git a/fs/smb/server/smb2pdu.c b/fs/smb/server/smb2pdu.c
+index 2c1b784d5041..f5e28cc04ae6 100644
+--- a/fs/smb/server/smb2pdu.c
++++ b/fs/smb/server/smb2pdu.c
+@@ -3664,8 +3664,23 @@ static int ksmbd_map_ea_name_to_xattr(const char *ea_name,
+ 
+ static int ksmbd_map_xattr_to_ea_name(const char *name, size_t name_len,
+ 				      const char **ea_name,
+-				      size_t *ea_name_len)
++				      size_t *ea_name_len, bool namespaced)
+ {
++	int rc;
++
++	if (ksmbd_is_private_xattr(name, name_len))
++		return 0;
++
++	if (namespaced) {
++		rc = ksmbd_validate_posix_ea_name(name, name_len);
++		if (rc)
++			return rc;
++
++		*ea_name = name;
++		*ea_name_len = name_len;
++		return 1;
++	}
++
+ 	if (strncmp(name, XATTR_USER_PREFIX, XATTR_USER_PREFIX_LEN))
+ 		return 0;
+ 
+@@ -7366,6 +7381,8 @@ static int smb2_get_ea(struct ksmbd_work *work, struct ksmbd_file *fp,
+ 	struct smb2_ea_info_req *ea_req = NULL;
+ 	const struct path *path;
+ 	const struct mnt_idmap *idmap = file_mnt_idmap(fp->filp);
++	bool namespaced = fp->is_posix_ctxt &&
++		work->conn->posix_ext_version >= SMB2_POSIX_VERSION_2;
+ 
+ 	if (!(fp->daccess & FILE_READ_EA_LE)) {
+ 		pr_err("Not permitted to read ext attr : 0x%x\n",
+@@ -7385,8 +7402,16 @@ static int smb2_get_ea(struct ksmbd_work *work, struct ksmbd_file *fp,
+ 
+ 		if (le32_to_cpu(req->InputBufferLength) <
+ 		    offsetof(struct smb2_ea_info_req, name) +
+-		    ea_req->EaNameLength)
++		    ea_req->EaNameLength + 1)
++			return -EINVAL;
++
++		if (namespaced &&
++		    (ea_req->name[ea_req->EaNameLength] != '\0' ||
++		     ksmbd_validate_posix_ea_name(ea_req->name,
++						 ea_req->EaNameLength))) {
++			rsp->hdr.Status = STATUS_INVALID_EA_NAME;
+ 			return -EINVAL;
++		}
+ 	} else {
+ 		/* need to send all EAs, if no specific EA is requested*/
+ 		if (le32_to_cpu(req->Flags) & SL_RETURN_SINGLE_ENTRY)
+@@ -7420,6 +7445,7 @@ static int smb2_get_ea(struct ksmbd_work *work, struct ksmbd_file *fp,
+ 	while (idx < xattr_list_len) {
+ 		const char *ea_name;
+ 		size_t visible_name_len;
++		int visible;
+ 
+ 		name = xattr_list + idx;
+ 		name_len = strlen(name);
+@@ -7427,8 +7453,15 @@ static int smb2_get_ea(struct ksmbd_work *work, struct ksmbd_file *fp,
+ 		ksmbd_debug(SMB, "%s, len %d\n", name, name_len);
+ 		idx += name_len + 1;
+ 
+-		if (!ksmbd_map_xattr_to_ea_name(name, name_len, &ea_name,
+-						&visible_name_len))
++		visible = ksmbd_map_xattr_to_ea_name(name, name_len, &ea_name,
++						     &visible_name_len,
++						     namespaced);
++		if (visible < 0) {
++			rc = visible;
++			rsp->hdr.Status = STATUS_INVALID_EA_NAME;
++			goto out;
++		}
++		if (!visible)
+ 			continue;
+ 
+ 		name_len = visible_name_len;
+-- 
+2.43.0
+

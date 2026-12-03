@@ -1,0 +1,82 @@
+From 6438a910485687a63cb433e3d0175910f7f3232e Mon Sep 17 00:00:00 2001
+Message-ID: <6438a910485687a63cb433e3d0175910f7f3232e.1796304945.git.tanze@kylinos.cn>
+In-Reply-To: <cover.1796304945.git.tanze@kylinos.cn>
+References: <cover.1796304945.git.tanze@kylinos.cn>
+From: Ze Tan <tanze@kylinos.cn>
+Date: Thu, 3 Dec 2026 11:11:43 +0800
+Subject: [RFC PATCH v2 04/20] ksmbd: handle empty and disappearing EAs
+
+A zero-length backing xattr is valid on Linux filesystems, but
+smb2_get_ea() currently treats every non-positive result from
+ksmbd_vfs_getxattr() as a fatal error and aborts EA enumeration with
+STATUS_INVALID_HANDLE, while smb2_set_ea() only deletes an existing EA
+when its value length is strictly positive.
+
+Skip zero-length EAs for non-POSIX opens so Windows clients do not see
+zero-length entries that they treat as corrupted EAs, and encode empty
+values for POSIX opens without passing a NULL buffer to memcpy(). Also
+treat rc >= 0 from ksmbd_vfs_casexattr_len() as an existing EA in
+smb2_set_ea() so zero-length EAs can be removed.
+
+An xattr can also disappear between listxattr() and getxattr(). Skip an
+entry that returns -ENODATA without consuming response space, while
+preserving other errors.
+
+Signed-off-by: Ze Tan <tanze@kylinos.cn>
+---
+ fs/smb/server/smb2pdu.c | 20 ++++++++++++--------
+ 1 file changed, 12 insertions(+), 8 deletions(-)
+
+diff --git a/fs/smb/server/smb2pdu.c b/fs/smb/server/smb2pdu.c
+index 05f539216bfb..ba0789a993fb 100644
+--- a/fs/smb/server/smb2pdu.c
++++ b/fs/smb/server/smb2pdu.c
+@@ -3660,8 +3660,8 @@ static int smb2_set_ea(struct smb2_ea_info *eabuf, unsigned int buf_len,
+ 						     attr_name,
+ 						     attr_name_len, NULL);
+ 
+-			/* delete the EA only when it exits */
+-			if (rc > 0) {
++			/* delete the EA only when it exists */
++			if (rc >= 0) {
+ 				rc = ksmbd_vfs_remove_xattr(idmap,
+ 							    path,
+ 							    attr_name,
+@@ -7312,24 +7312,28 @@ static int smb2_get_ea(struct ksmbd_work *work, struct ksmbd_file *fp,
+ 			continue;
+ 
+ 		ptr = eainfo->name + name_len + 1;
+-		buf_free_len -= (offsetof(struct smb2_ea_info, name) +
+-				name_len + 1);
+-		/* bailout if xattr can't fit in buf_free_len */
+ 		value_len = ksmbd_vfs_getxattr(idmap, path->dentry,
+ 					       name, &buf);
+-		if (value_len <= 0) {
+-			rc = -ENOENT;
++		if (value_len == -ENODATA)
++			continue;
++		if (value_len < 0) {
++			rc = value_len;
+ 			rsp->hdr.Status = STATUS_INVALID_HANDLE;
+ 			goto out;
+ 		}
++		if (!value_len && !fp->is_posix_ctxt)
++			continue;
+ 
++		buf_free_len -= (offsetof(struct smb2_ea_info, name) +
++				name_len + 1);
+ 		buf_free_len -= value_len;
+ 		if (buf_free_len < 0) {
+ 			kfree(buf);
+ 			break;
+ 		}
+ 
+-		memcpy(ptr, buf, value_len);
++		if (value_len)
++			memcpy(ptr, buf, value_len);
+ 		kfree(buf);
+ 
+ 		ptr += value_len;
+-- 
+2.43.0
+
